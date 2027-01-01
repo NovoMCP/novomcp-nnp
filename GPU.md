@@ -114,3 +114,17 @@ screening accuracy suffices.
 **Building the arm64 image:** the `[cu13]` stack is large (~17 GB installed), so
 build on a native arm64 host with ample disk (a Spark itself, or an arm64 CI
 runner) rather than QEMU-emulating it on a small x86 runner.
+
+## Published tags
+
+| Tag | Dockerfile | Arch | Compute |
+| :---- | :---- | :---- | :---- |
+| `:latest` | `Dockerfile` | amd64 | **CPU only** — `torch==2.5.1+cpu` |
+| `:spark` | `Dockerfile.gpu` | arm64 | GPU, for GB10 |
+| `:gpu-amd64` | `Dockerfile.gpu` | amd64 | GPU, for an x86 workstation |
+
+`:latest` carries a CPU-only torch and nothing in its name says so. On an x86
+machine with a real GPU it answers every request from the CPU: the ALCHEMI engine
+reports `engine_used: ase` and still returns a valid result, so the downgrade is
+visible only to a caller that reads that field. **On a GPU host, pull
+`:gpu-amd64`, not `:latest`.**

@@ -42,3 +42,107 @@ jobs:
           context: .
           push: true
           tags: ${{ env.IMG }}
+
+  # The GPU image, for x86_64. `:latest` above is built from `Dockerfile`, which
+  # installs torch==2.5.1+cpu — it is a CPU-only image and nothing in its name
+  # says so. On an x86 workstation with a real GPU it answers every request from
+  # the CPU, and the ALCHEMI engine reports `engine_used: ase` while still
+  # returning a valid result. Deployments read a missing tag as "use latest", so
+  # until this exists there is no amd64 image that can use a card.
+  #
+  # `:spark` is the arm64 GPU build for GB10. This is its x86 counterpart, named
+  # for what it is rather than for a machine: `:gpu-amd64`.
+  #
+  # `:latest` is deliberately untouched. Nothing that currently pulls it changes.
+  gpu-image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # GPU.md records the [cu13] stack as ~17 GB installed. A stock runner has
+      # roughly 14 GB free on the root filesystem, so the build runs out of space
+      # before it finishes unless the preinstalled toolchains come off first.
+      - name: Reclaim runner disk
+        run: |
+          echo "before:"; df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune -af || true
+          echo "after:"; df -h / | tail -1
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        run: |
+          echo "GPU_IMG=ghcr.io/${GITHUB_REPOSITORY,,}:gpu-amd64" >> "$GITHUB_ENV"
+          echo "GPU_SHA=ghcr.io/${GITHUB_REPOSITORY,,}:gpu-amd64-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      # Built on pull requests too, without pushing: this image is large and its
+      # dependency set is the part most likely to break, so a broken build
+      # should fail before merge rather than on the next deployment.
+      - name: Build the GPU image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.gpu
+          platforms: linux/amd64
+          load: ${{ github.ref != 'refs/heads/main' }}
+          push: ${{ github.ref == 'refs/heads/main' }}
+          tags: ${{ env.GPU_IMG }},${{ env.GPU_SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The assertion that matters, and the one that would have caught the
+      # CPU-only image being the only amd64 tag: a CUDA-enabled torch reports a
+      # CUDA version, a CPU wheel reports None. No GPU is needed to ask.
+      #
+      # The architecture list is printed in the same step rather than asserted.
+      # The step already imports torch, so asking costs nothing, and printing it
+      # here means the next base-image bump cannot silently drop an architecture
+      # without CI saying so — a console query answers the question once, this
+      # answers it on every build.
+      #
+      # It is not asserted yet because the right assertion is not yet known.
+      # Reading it needs care: the list mixes native cubins (sm_120 — compiled
+      # Blackwell kernels, nothing more needed) with PTX (compute_90 and the
+      # like — not machine code, JIT-compiled onto a newer architecture at first
+      # kernel launch, given a new enough driver). So an absent sm_120 with PTX
+      # present is a third outcome, not a blocked one: it runs, at a one-time JIT
+      # cost. Once it is clear which of the three this image is, the matching
+      # assertion belongs here.
+      - name: The image is a CUDA build, not a CPU one
+        if: github.ref != 'refs/heads/main'
+        run: |
+          docker run --rm --entrypoint python3 ${{ env.GPU_IMG }} -c '
+          import torch
+          cuda = torch.version.cuda
+          print("torch", torch.__version__, "| CUDA", cuda)
+          assert cuda, "this image carries a CPU-only torch — that is the bug this tag exists to fix"
+          print("ok: CUDA-enabled torch")
+
+          archs = torch.cuda.get_arch_list()
+          print("arch list:", " ".join(archs) if archs else "(empty)")
+          native = [a for a in archs if a.startswith("sm_")]
+          ptx = [a for a in archs if a.startswith("compute_")]
+          print("  native cubins:", " ".join(native) or "none")
+          print("  PTX:          ", " ".join(ptx) or "none")
+          if "sm_120" in native:
+              print("  sm_120: native — Blackwell needs no rebuild")
+          elif ptx:
+              print("  sm_120: absent, but PTX is present — expected to JIT onto Blackwell "
+                    "at a one-time cost on first kernel launch, given a new enough driver")
+          else:
+              print("  sm_120: absent and no PTX — Blackwell would need a rebuild")
+          '
