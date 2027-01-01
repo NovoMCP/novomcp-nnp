@@ -107,6 +107,21 @@ jobs:
       # The assertion that matters, and the one that would have caught the
       # CPU-only image being the only amd64 tag: a CUDA-enabled torch reports a
       # CUDA version, a CPU wheel reports None. No GPU is needed to ask.
+      #
+      # The architecture list is printed in the same step rather than asserted.
+      # The step already imports torch, so asking costs nothing, and printing it
+      # here means the next base-image bump cannot silently drop an architecture
+      # without CI saying so — a console query answers the question once, this
+      # answers it on every build.
+      #
+      # It is not asserted yet because the right assertion is not yet known.
+      # Reading it needs care: the list mixes native cubins (sm_120 — compiled
+      # Blackwell kernels, nothing more needed) with PTX (compute_90 and the
+      # like — not machine code, JIT-compiled onto a newer architecture at first
+      # kernel launch, given a new enough driver). So an absent sm_120 with PTX
+      # present is a third outcome, not a blocked one: it runs, at a one-time JIT
+      # cost. Once it is clear which of the three this image is, the matching
+      # assertion belongs here.
       - name: The image is a CUDA build, not a CPU one
         if: github.ref != 'refs/heads/main'
         run: |
@@ -116,4 +131,18 @@ jobs:
           print("torch", torch.__version__, "| CUDA", cuda)
           assert cuda, "this image carries a CPU-only torch — that is the bug this tag exists to fix"
           print("ok: CUDA-enabled torch")
+
+          archs = torch.cuda.get_arch_list()
+          print("arch list:", " ".join(archs) if archs else "(empty)")
+          native = [a for a in archs if a.startswith("sm_")]
+          ptx = [a for a in archs if a.startswith("compute_")]
+          print("  native cubins:", " ".join(native) or "none")
+          print("  PTX:          ", " ".join(ptx) or "none")
+          if "sm_120" in native:
+              print("  sm_120: native — Blackwell needs no rebuild")
+          elif ptx:
+              print("  sm_120: absent, but PTX is present — expected to JIT onto Blackwell "
+                    "at a one-time cost on first kernel launch, given a new enough driver")
+          else:
+              print("  sm_120: absent and no PTX — Blackwell would need a rebuild")
           '
